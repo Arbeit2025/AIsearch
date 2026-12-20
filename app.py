@@ -1,23 +1,28 @@
-# AIsearch - AI関連専用検索ツール
-# AI関連のコンテンツ・ニュース・コンペだけを検索する単一ファイルFlaskアプリ。
-# 情報源はAPIキー不要で取得できるもののみ（Hacker News Algolia / GitHub Search / AI系RSS）。
-# コンペはHN検索＋主要プラットフォームへの外部検索リンク（リンク生成でありスクレイピングではない）。
+# AIsearch - AI関連専用検索ツール（日本語のみ）
+# AI関連のコンテンツ・ニュース・コンペだけを、日本語の結果に限って検索する
+# 単一ファイルFlaskアプリ。
+# 情報源はAPIキー不要で取得できる日本語のもののみ
+# （Google News RSS 日本語版 / Qiita API / Zenn 検索API※非公式）。
+# 英語の情報源（Hacker News / arXiv / GitHub / 英語RSS）は使わない。
+# コンペはGoogle News検索＋国内プラットフォームへの外部検索リンク
+# （リンク生成でありスクレイピングではない）。
 # 検索クエリ等の入力はサーバー側に保存しない。
 #
-# Unit 1: データ（キーワード・RSSフィード・コンペリンク）
-# Unit 2: 純関数（正規化・AI関連判定・重複排除）
+# Unit 1: データ（キーワード・コンペリンク）
+# Unit 2: 純関数（正規化・AI関連判定・日本語判定・重複排除）
 # Unit 3: 情報源フェッチ（失敗しても例外を外に出さず status で返す）
-# Unit 4: 検索の統合
+# Unit 4: 検索の統合（AI関連かつ日本語の結果だけを通す）
 # Unit 5: 画面（HTML/CSS/JS）
 # Unit 6: ルーティング
 
-import html
+import json
 import re
 import urllib.parse
-import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
+import requests
 from flask import Flask, jsonify, render_template_string, request
 
 app = Flask(__name__)
@@ -33,23 +38,18 @@ AI_KEYWORDS = [
     "人工知能", "生成ai", "生成 ai", "機械学習", "深層学習", "大規模言語モデル",
     "自然言語処理", "ニューラルネットワーク", "ディープラーニング",
 ]
-COMPETITION_KEYWORDS = ["competition", "hackathon", "contest", "kaggle", "コンペ", "ハッカソン", "コンテスト"]
 
-RSS_FEEDS = [
-    ("OpenAI News", "https://openai.com/news/rss.xml"),
-    ("Google AI Blog", "https://blog.google/technology/ai/rss/"),
-    ("Hugging Face Blog", "https://huggingface.co/blog/feed.xml"),
-]
-
+# 日本語プラットフォームのみ（Kaggle / Devpost は英語のため含めない）
 COMPETITION_SITES = [
-    ("Kaggle Competitions", "https://www.kaggle.com/competitions?search={q}"),
     ("SIGNATE", "https://signate.jp/competitions"),
+    ("ProbSpace", "https://prob.space/competitions"),
+    ("Nishika", "https://www.nishika.com/competitions"),
     ("connpass (AI/機械学習)", "https://connpass.com/search/?q={q}"),
-    ("Devpost Hackathons", "https://devpost.com/hackathons?search={q}"),
 ]
 
 CATEGORIES = ("all", "news", "content", "competition")
 TIMEOUT = 12
+DEFAULT_QUERY = "生成AI"
 
 # ---------------------------------------------------------------
 # Unit 2: 純関数
@@ -77,6 +77,14 @@ def is_ai_related(text, query=""):
     return False
 
 
+_JAPANESE_RE = re.compile(r"[぀-ゟ゠-ヿ一-鿿]")
+
+
+def is_japanese_text(text):
+    """ひらがな・カタカナ・漢字のいずれかを含むテキストか。"""
+    return bool(text) and bool(_JAPANESE_RE.search(text))
+
+
 def matches_query(text, query):
     q = normalize_text(query)
     if not q:
@@ -99,102 +107,90 @@ def competition_links(query):
     q = urllib.parse.quote(query or "AI")
     return [{"name": name, "url": tpl.format(q=q)} for name, tpl in COMPETITION_SITES]
 
+
+def _strip_markup(text):
+    t = re.sub(r"<[^>]+>", " ", text or "")
+    t = re.sub(r"[#>*`_]+", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
+
 # ---------------------------------------------------------------
 # Unit 3: 情報源フェッチ
 
 def _fetch(url, accept="application/json"):
-    req = urllib.request.Request(url, headers={"User-Agent": "AIsearch/1.0", "Accept": accept})
-    with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-        return resp.read()
+    # Zenn（Cloudflare配下）は urllib だと IncompleteRead になりやすいため
+    # requests で取得する（実取得で確認済み）。
+    resp = requests.get(url, headers={
+        "User-Agent": "AIsearch/1.0",
+        "Accept": accept,
+    }, timeout=TIMEOUT)
+    resp.raise_for_status()
+    return resp.content
 
 
-def fetch_hn(query, competition=False):
-    q = (query or "AI") + (" competition hackathon" if competition else "")
-    url = "https://hn.algolia.com/api/v1/search?hitsPerPage=20&tags=story&query=" + urllib.parse.quote(q)
-    import json
+def fetch_google_news(query, competition=False):
+    """Google News RSS（日本語版）でニュースを検索する。"""
+    base = (query or DEFAULT_QUERY).strip()
+    q = base + " コンペ ハッカソン コンテスト" if competition else base
+    url = ("https://news.google.com/rss/search?q=" + urllib.parse.quote(q)
+           + "&hl=ja&gl=JP&ceid=JP:ja")
+    raw = _fetch(url, accept="application/rss+xml, application/xml, text/xml")
+    root = ET.fromstring(raw)
+    out = []
+    for item in root.iter("item"):
+        title = (item.findtext("title") or "").strip()
+        link = (item.findtext("link") or "").strip()
+        desc = _strip_markup(item.findtext("description") or "")
+        date = ""
+        pub = item.findtext("pubDate") or ""
+        try:
+            date = parsedate_to_datetime(pub).strftime("%Y-%m-%d")
+        except Exception:
+            date = pub[:16]
+        out.append({
+            "title": title, "url": link, "source": "Google News",
+            "kind": "コンペ・ハッカソン" if competition else "ニュース",
+            "summary": desc[:240], "date": date,
+        })
+    return out
+
+
+def fetch_qiita(query):
+    """Qiita API v2（認証不要）で日本語記事を検索する。"""
+    q = urllib.parse.quote(query or DEFAULT_QUERY)
+    url = f"https://qiita.com/api/v2/items?query={q}&per_page=20"
     data = json.loads(_fetch(url))
     out = []
-    for h in data.get("hits", []):
-        title = h.get("title") or ""
-        if not is_ai_related(title, query) and not competition:
-            continue
+    for it in data if isinstance(data, list) else []:
+        title = it.get("title") or ""
+        body = _strip_markup(it.get("body") or "")
+        out.append({
+            "title": title, "url": it.get("url") or "", "source": "Qiita",
+            "kind": "コンテンツ（記事）", "summary": body[:240],
+            "date": (it.get("created_at") or "")[:10],
+        })
+    return out
+
+
+def fetch_zenn(query):
+    """Zenn 検索API（非公式）で日本語記事を検索する。
+
+    非公式APIのため、仕様変更時は例外となり、呼び出し側で取得失敗として
+    表示される（全体は落とさない）。
+    """
+    q = urllib.parse.quote(query or DEFAULT_QUERY)
+    url = f"https://zenn.dev/api/search?q={q}&source=articles"
+    data = json.loads(_fetch(url))
+    out = []
+    for it in data.get("articles", []) if isinstance(data, dict) else []:
+        title = it.get("title") or ""
+        path = it.get("path") or ""
         out.append({
             "title": title,
-            "url": h.get("url") or ("https://news.ycombinator.com/item?id=" + str(h.get("objectID"))),
-            "source": "Hacker News",
-            "kind": "ニュース" if not competition else "コンペ・ハッカソン",
-            "summary": "",
-            "date": (h.get("created_at") or "")[:10],
+            "url": ("https://zenn.dev" + path) if path else "",
+            "source": "Zenn",
+            "kind": "コンテンツ（記事）", "summary": "",
+            "date": (it.get("published_at") or "")[:10],
         })
-    return out
-
-
-def fetch_github(query):
-    q = urllib.parse.quote((query or "AI") + " in:name,description,readme")
-    url = f"https://api.github.com/search/repositories?q={q}&per_page=15&sort=stars"
-    import json
-    data = json.loads(_fetch(url))
-    out = []
-    for it in data.get("items", []):
-        title = it.get("full_name") or ""
-        desc = it.get("description") or ""
-        if not is_ai_related(title + " " + desc, query):
-            continue
-        out.append({
-            "title": title, "url": it.get("html_url") or "", "source": "GitHub",
-            "kind": "コンテンツ（リポジトリ）", "summary": desc,
-            "date": (it.get("updated_at") or "")[:10],
-        })
-    return out
-
-
-def fetch_arxiv(query):
-    q = urllib.parse.quote(f"cat:cs.AI OR cat:cs.CL OR cat:cs.LG")
-    kw = urllib.parse.quote(query or "artificial intelligence")
-    url = f"https://export.arxiv.org/api/query?search_query={q}+AND+all:{kw}&max_results=15&sortBy=submittedDate&sortOrder=descending"
-    raw = _fetch(url, accept="application/atom+xml, application/xml")
-    root = ET.fromstring(raw)
-    ns = {"a": "http://www.w3.org/2005/Atom"}
-    out = []
-    for e in root.findall("a:entry", ns):
-        title = re.sub(r"\s+", " ", e.findtext("a:title", "", ns)).strip()
-        link = ""
-        for lnk in e.findall("a:link", ns):
-            if lnk.get("rel") == "alternate":
-                link = lnk.get("href") or ""
-        summary = re.sub(r"\s+", " ", e.findtext("a:summary", "", ns)).strip()
-        if not is_ai_related(title + " " + summary, query):
-            continue
-        out.append({
-            "title": title, "url": link, "source": "arXiv",
-            "kind": "コンテンツ（論文）", "summary": summary[:240],
-            "date": (e.findtext("a:published", "", ns) or "")[:10],
-        })
-    return out
-
-
-def fetch_rss(query):
-    out = []
-    for name, feed_url in RSS_FEEDS:
-        try:
-            raw = _fetch(feed_url, accept="application/rss+xml, application/xml, text/xml")
-            root = ET.fromstring(raw)
-            for item in root.iter("item"):
-                title = (item.findtext("title") or "").strip()
-                link = (item.findtext("link") or "").strip()
-                desc = re.sub(r"<[^>]+>", " ", item.findtext("description") or "").strip()
-                if query and not matches_query(title + " " + desc, query):
-                    continue
-                if not is_ai_related(title + " " + desc, query) and query:
-                    continue
-                out.append({
-                    "title": title, "url": link, "source": name, "kind": "ニュース",
-                    "summary": desc[:240], "date": (item.findtext("pubDate") or "")[:16],
-                })
-        except Exception:
-            # フィード単位の失敗は呼び出し側の統合結果に source status として出すため、
-            # ここではそのフィード分を空にして続行する（全体は落とさない）
-            continue
     return out
 
 # ---------------------------------------------------------------
@@ -214,17 +210,19 @@ def run_search(query, category):
             sources.append({"name": name, "status": "error", "detail": f"取得できなかった（{type(e).__name__}）"})
 
     if category in ("all", "news"):
-        attempt("Hacker News", fetch_hn, query, False)
-        attempt("AI系RSS (OpenAI / Google AI / Hugging Face)", fetch_rss, query)
+        attempt("Google News（日本語）", fetch_google_news, query, False)
     if category in ("all", "content"):
-        attempt("arXiv", fetch_arxiv, query)
-        attempt("GitHub", fetch_github, query)
-        attempt("Hacker News", fetch_hn, query, False)
+        attempt("Qiita", fetch_qiita, query)
+        attempt("Zenn（非公式API）", fetch_zenn, query)
     ext = []
     if category in ("all", "competition"):
-        attempt("Hacker News（コンペ検索）", fetch_hn, query, True)
+        attempt("Google News（コンペ検索）", fetch_google_news, query, True)
         ext = competition_links(query)
 
+    # 日本語のみ：AI関連かつ日本語文字を含む結果だけを通す
+    results = [r for r in results
+               if is_japanese_text((r.get("title") or "") + " " + (r.get("summary") or ""))
+               and is_ai_related((r.get("title") or "") + " " + (r.get("summary") or ""), query)]
     results = dedupe_results(results)
     results.sort(key=lambda r: r.get("date", ""), reverse=True)
     return {"query": query, "category": category, "results": results[:60],
@@ -278,7 +276,7 @@ async function doSearch() {
         ? '<div class="status">' + esc(s.name) + '：' + s.count + '件</div>'
         : '<div class="status"><span class="err">' + esc(s.name) + '：' + esc(s.detail || '取得できなかった') + '</span></div>';
     });
-    if (!d.results.length) h += '<p>AI関連の結果は見つかりませんでした。</p>';
+    if (!d.results.length) h += '<p>AI関連の日本語の結果は見つかりませんでした。</p>';
     d.results.forEach(it => {
       h += '<div class="result"><a href="' + esc(it.url) + '" target="_blank" rel="noopener">' + esc(it.title) + '</a>'
          + '<div class="meta">' + esc(it.source) + ' / ' + esc(it.kind) + (it.date ? ' / ' + esc(it.date) : '') + '</div>'
@@ -297,12 +295,12 @@ function esc(s){ const d=document.createElement('div'); d.textContent = s == nul
 HTML = """<!DOCTYPE html>
 <html lang="ja"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AIsearch - AI関連専用検索</title><style>{{ css|safe }}</style></head>
+<title>AIsearch - AI関連専用検索（日本語のみ）</title><style>{{ css|safe }}</style></head>
 <body>
-<header><h1>AIsearch</h1><p>AI関連のコンテンツ・ニュース・コンペだけを検索できるツール</p></header>
+<header><h1>AIsearch</h1><p>AI関連のコンテンツ・ニュース・コンペだけを、日本語で検索できるツール</p></header>
 <main>
 <div class="card">
-<form id="f"><input type="text" id="q" placeholder="例：LLM、生成AI、エージェント" aria-label="検索キーワード">
+<form id="f"><input type="text" id="q" placeholder="例：生成AI、エージェント、機械学習" aria-label="検索キーワード">
 <button type="submit">検索</button></form>
 <div class="tabs">
 <button data-cat="all" class="active">すべて</button>
@@ -310,11 +308,11 @@ HTML = """<!DOCTYPE html>
 <button data-cat="content">コンテンツ</button>
 <button data-cat="competition">コンペ・ハッカソン</button>
 </div>
-<p class="note">情報源：Hacker News / arXiv / GitHub / AI系RSS（OpenAI・Google AI・Hugging Face）。コンペは各プラットフォームへの外部検索リンクも表示します。入力は保存しません。</p>
-<div id="out"><p class="note">キーワードを入れて検索してください。空欄で検索すると最新のAI関連情報を表示します。</p></div>
+<p class="note">日本語の結果だけを表示します。情報源：Google News（日本語）／Qiita／Zenn（非公式APIのため、仕様変更時は取得失敗として表示します）。コンペは国内プラットフォーム（SIGNATE／ProbSpace／Nishika／connpass）への外部検索リンクも表示します。入力は保存しません。</p>
+<div id="out"><p class="note">キーワードを入れて検索してください。空欄で検索すると最新のAI関連の日本語情報を表示します。</p></div>
 </div>
 </main>
-<footer>AIsearch - AI関連専用検索ツール</footer>
+<footer>AIsearch - AI関連専用検索ツール（日本語のみ）</footer>
 <script>{{ script|safe }}</script>
 </body></html>"""
 
